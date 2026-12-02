@@ -28,3 +28,8 @@ On first launch, grant macOS permissions when prompted:
 2. **Camera**
 3. **Microphone**
 4. **Desktop Folder** (when saving your first MP4)
+
+## Prompt
+This app was created from the following prompt:
+
+> Build me a free version of Loom that records my screen with my camera in a circle on it, and saves the recording to my Desktop as an MP4 file.
