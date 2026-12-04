@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreImage
 import CoreMedia
 import CoreVideo
 import ScreenCaptureKit
@@ -7,6 +8,8 @@ import VideoToolbox
 
 enum RecorderError: LocalizedError {
     case noDisplaySelected
+    case noWindowSelected
+    case noCameraAvailable
     case writerFailed(String)
     case missingOutputFile
 
@@ -14,6 +17,10 @@ enum RecorderError: LocalizedError {
         switch self {
         case .noDisplaySelected:
             return "No display selected for recording."
+        case .noWindowSelected:
+            return "No window selected for recording."
+        case .noCameraAvailable:
+            return "No camera available for Camera-Only recording."
         case .writerFailed(let msg):
             return "MP4 encoder error: \(msg)"
         case .missingOutputFile:
@@ -30,6 +37,7 @@ private final class WriterPipeline: @unchecked Sendable {
     private var videoInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var audioInput: AVAssetWriterInput?
+    private var compositor: VideoCompositor?
 
     private var tempOutputURL: URL?
     private var hasAudioTrack = false
@@ -43,7 +51,13 @@ private final class WriterPipeline: @unchecked Sendable {
     private var lastAudioPTS: CMTime = .invalid
     private var isStopping = false
 
-    func configure(pixelWidth: Int, pixelHeight: Int, frameRate: Int, audioEnabled: Bool) throws {
+    func configure(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        frameRate: Int,
+        audioEnabled: Bool,
+        compositor: VideoCompositor?
+    ) throws {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("loom-recording-\(UUID().uuidString).mp4")
         try? FileManager.default.removeItem(at: tempURL)
@@ -105,6 +119,7 @@ private final class WriterPipeline: @unchecked Sendable {
             self.videoInput = vInput
             self.pixelBufferAdaptor = adaptor
             self.audioInput = aInput
+            self.compositor = compositor
             self.tempOutputURL = tempURL
             self.hasAudioTrack = (aInput != nil)
             self.isPaused = false
@@ -179,7 +194,59 @@ private final class WriterPipeline: @unchecked Sendable {
                 return
             }
 
-            if adaptor.append(pixelBuffer, withPresentationTime: relativePTS) {
+            let bufferToWrite: CVPixelBuffer
+            if let comp = self.compositor, comp.needsCompositing {
+                guard let composed = comp.composeScreenFrame(
+                    sourcePixelBuffer: pixelBuffer,
+                    into: adaptor.pixelBufferPool
+                ) else { return }
+                bufferToWrite = composed
+            } else {
+                bufferToWrite = pixelBuffer
+            }
+
+            if adaptor.append(bufferToWrite, withPresentationTime: relativePTS) {
+                self.lastVideoPTS = relativePTS
+            }
+        }
+    }
+
+    func enqueueCameraOnlyFrame(_ image: CIImage, pts rawPTS: CMTime) {
+        guard rawPTS.isValid else { return }
+
+        writerQueue.async { [weak self] in
+            guard let self = self,
+                  !self.isStopping,
+                  !self.isPaused,
+                  let writer = self.assetWriter,
+                  let vInput = self.videoInput,
+                  let adaptor = self.pixelBufferAdaptor,
+                  let comp = self.compositor else {
+                return
+            }
+
+            if !self.hasStartedSession {
+                guard writer.startWriting() else { return }
+                writer.startSession(atSourceTime: .zero)
+                self.hasStartedSession = true
+                self.videoStartPTS = rawPTS
+            }
+
+            guard writer.status == .writing, vInput.isReadyForMoreMediaData else { return }
+
+            let relativePTS = CMTimeSubtract(CMTimeSubtract(rawPTS, self.videoStartPTS), self.totalPausedDuration)
+            guard relativePTS >= .zero else { return }
+
+            if self.lastVideoPTS.isValid && relativePTS <= self.lastVideoPTS {
+                return
+            }
+
+            guard let composed = comp.composeCameraOnlyFrame(
+                cameraImage: image,
+                into: adaptor.pixelBufferPool
+            ) else { return }
+
+            if adaptor.append(composed, withPresentationTime: relativePTS) {
                 self.lastVideoPTS = relativePTS
             }
         }
@@ -291,6 +358,7 @@ private final class WriterPipeline: @unchecked Sendable {
         videoInput = nil
         pixelBufferAdaptor = nil
         audioInput = nil
+        compositor = nil
         tempOutputURL = nil
         hasStartedSession = false
         videoStartPTS = .invalid
@@ -367,6 +435,8 @@ final class ScreenRecorder: NSObject, ObservableObject {
     private var streamOutput: StreamOutputProxy?
     private var audioMixer: AudioMixer?
     private var micCapture: MicCapture?
+    private var cameraManager: CameraManager?
+    private var activeCompositor: VideoCompositor?
     private let pipeline = WriterPipeline()
 
     private let videoQueue = DispatchQueue(label: "com.anillevi.loomclone.video", qos: .userInteractive)
@@ -376,51 +446,34 @@ final class ScreenRecorder: NSObject, ObservableObject {
     private var activeSegmentStart: Date?
     private var accumulatedDuration: TimeInterval = 0
 
+    func registerClickForAutoZoom(normalizedPoint: CGPoint) {
+        activeCompositor?.registerClick(normalizedPoint: normalizedPoint)
+    }
+
     func startRecording(
-        displayOption: DisplayOption,
+        config: RecordingConfig,
         excludedWindows: [NSWindow],
-        frameRate: Int,
+        cameraBubbleWindow: NSWindow?,
+        cameraManager: CameraManager,
         micCapture: MicCapture,
-        micEnabled: Bool,
-        systemAudioEnabled: Bool
+        micEnabled: Bool
     ) async throws {
         guard !isRecording else { return }
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let scDisplay = content.displays.first(where: { $0.displayID == displayOption.id }) else {
-            throw RecorderError.noDisplaySelected
-        }
-
-        let excludedWindowIDs = Set(excludedWindows.map { CGWindowID($0.windowNumber) })
-        let scExcluded = content.windows.filter { excludedWindowIDs.contains($0.windowID) }
-
-        let filter = SCContentFilter(display: scDisplay, excludingWindows: scExcluded)
-
-        let streamConfig = SCStreamConfiguration()
-        streamConfig.width = displayOption.pixelWidth
-        streamConfig.height = displayOption.pixelHeight
-        streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(frameRate))
-        streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
-        streamConfig.showsCursor = true
-        streamConfig.queueDepth = 6
-        streamConfig.capturesAudio = systemAudioEnabled
-        if systemAudioEnabled {
-            streamConfig.sampleRate = 48000
-            streamConfig.channelCount = 2
-            streamConfig.excludesCurrentProcessAudio = true
-        }
-
+        self.cameraManager = cameraManager
+        let frameRate = config.frameRate.rawValue
+        let systemAudioEnabled = config.systemAudioEnabled && config.captureMode != .cameraOnly
         let audioEnabled = micEnabled || systemAudioEnabled
-        try pipeline.configure(
-            pixelWidth: displayOption.pixelWidth,
-            pixelHeight: displayOption.pixelHeight,
-            frameRate: frameRate,
-            audioEnabled: audioEnabled
-        )
 
         let activePipeline = pipeline
         if audioEnabled {
-            let mixer = AudioMixer(micEnabled: micEnabled, systemEnabled: systemAudioEnabled) { mixedBuffer in
+            let mixer = AudioMixer(
+                micEnabled: micEnabled,
+                systemEnabled: systemAudioEnabled,
+                micVolume: Float(config.micVolume),
+                systemVolume: Float(config.systemAudioVolume),
+                voiceIsolation: config.voiceIsolationEnabled
+            ) { mixedBuffer in
                 activePipeline.enqueueAudioBuffer(mixedBuffer)
             }
             self.audioMixer = mixer
@@ -434,6 +487,150 @@ final class ScreenRecorder: NSObject, ObservableObject {
             self.audioMixer = nil
             self.micCapture = nil
         }
+
+        if config.captureMode == .cameraOnly {
+            guard config.selectedCamera != nil else {
+                throw RecorderError.noCameraAvailable
+            }
+            let outW = 1280
+            let outH = 720
+            let comp = VideoCompositor(
+                outputWidth: outW,
+                outputHeight: outH,
+                canvasTheme: config.canvasTheme,
+                canvasPadding: CGFloat(config.canvasPadding),
+                autoZoomEnabled: false,
+                compositeCamera: false,
+                bubbleShape: config.bubbleShape,
+                bubbleSize: config.bubbleSize,
+                cameraManager: cameraManager
+            )
+            self.activeCompositor = comp
+            try pipeline.configure(
+                pixelWidth: outW,
+                pixelHeight: outH,
+                frameRate: frameRate,
+                audioEnabled: audioEnabled,
+                compositor: comp
+            )
+
+            cameraManager.setRecordingHandler { image, pts in
+                activePipeline.enqueueCameraOnlyFrame(image, pts: pts)
+            }
+
+            isRecording = true
+            isPaused = false
+            elapsedSeconds = 0
+            accumulatedDuration = 0
+            activeSegmentStart = Date()
+            startUITimer()
+            return
+        }
+
+        // ScreenCaptureKit modes: .display, .window, .area
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let filter: SCContentFilter
+        let streamConfig = SCStreamConfiguration()
+        let outW: Int
+        let outH: Int
+        let shouldCompositeCamera: Bool
+
+        switch config.captureMode {
+        case .window:
+            guard let winOption = config.selectedWindow,
+                  let scWin = content.windows.first(where: { $0.windowID == winOption.id }) else {
+                throw RecorderError.noWindowSelected
+            }
+            filter = SCContentFilter(desktopIndependentWindow: scWin)
+            let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+            let rawW = Int((scWin.frame.width * scale).rounded())
+            let rawH = Int((scWin.frame.height * scale).rounded())
+            outW = max(320, min(3840, (rawW / 2) * 2))
+            outH = max(240, min(2160, (rawH / 2) * 2))
+            streamConfig.width = outW
+            streamConfig.height = outH
+            shouldCompositeCamera = config.cameraEnabled
+
+        case .area:
+            guard let displayOption = config.selectedDisplay,
+                  let scDisplay = content.displays.first(where: { $0.displayID == displayOption.id }) else {
+                throw RecorderError.noDisplaySelected
+            }
+            let cropRect = config.selectedAreaRect ?? CGRect(x: 0, y: 0, width: scDisplay.width, height: scDisplay.height)
+            let needComp = (config.canvasTheme != .none) || config.autoZoomOnClicks
+            var allExcluded = excludedWindows
+            if needComp, let bubble = cameraBubbleWindow {
+                allExcluded.append(bubble)
+            }
+            filter = Self.makeDisplayFilter(
+                scDisplay: scDisplay,
+                content: content,
+                excludedWindows: allExcluded,
+                excludedBundleIDs: config.excludedAppBundleIDs
+            )
+            let rawW = Int((cropRect.width * displayOption.scaleFactor).rounded())
+            let rawH = Int((cropRect.height * displayOption.scaleFactor).rounded())
+            outW = max(160, min(3840, (rawW / 2) * 2))
+            outH = max(120, min(2160, (rawH / 2) * 2))
+            streamConfig.sourceRect = cropRect
+            streamConfig.width = outW
+            streamConfig.height = outH
+            shouldCompositeCamera = needComp && config.cameraEnabled
+
+        case .display, .cameraOnly:
+            guard let displayOption = config.selectedDisplay,
+                  let scDisplay = content.displays.first(where: { $0.displayID == displayOption.id }) else {
+                throw RecorderError.noDisplaySelected
+            }
+            let needComp = (config.canvasTheme != .none) || config.autoZoomOnClicks
+            var allExcluded = excludedWindows
+            if needComp, let bubble = cameraBubbleWindow {
+                allExcluded.append(bubble)
+            }
+            filter = Self.makeDisplayFilter(
+                scDisplay: scDisplay,
+                content: content,
+                excludedWindows: allExcluded,
+                excludedBundleIDs: config.excludedAppBundleIDs
+            )
+            outW = displayOption.pixelWidth
+            outH = displayOption.pixelHeight
+            streamConfig.width = outW
+            streamConfig.height = outH
+            shouldCompositeCamera = needComp && config.cameraEnabled
+        }
+
+        streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(frameRate))
+        streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
+        streamConfig.showsCursor = true
+        streamConfig.queueDepth = 6
+        streamConfig.capturesAudio = systemAudioEnabled
+        if systemAudioEnabled {
+            streamConfig.sampleRate = 48000
+            streamConfig.channelCount = 2
+            streamConfig.excludesCurrentProcessAudio = true
+        }
+
+        let comp = VideoCompositor(
+            outputWidth: outW,
+            outputHeight: outH,
+            canvasTheme: config.canvasTheme,
+            canvasPadding: CGFloat(config.canvasPadding),
+            autoZoomEnabled: config.autoZoomOnClicks,
+            compositeCamera: shouldCompositeCamera,
+            bubbleShape: config.bubbleShape,
+            bubbleSize: config.bubbleSize,
+            cameraManager: cameraManager
+        )
+        self.activeCompositor = comp
+
+        try pipeline.configure(
+            pixelWidth: outW,
+            pixelHeight: outH,
+            frameRate: frameRate,
+            audioEnabled: audioEnabled,
+            compositor: comp
+        )
 
         let mixerRef = self.audioMixer
         let proxy = StreamOutputProxy(
@@ -468,8 +665,33 @@ final class ScreenRecorder: NSObject, ObservableObject {
         startUITimer()
     }
 
+    private static func makeDisplayFilter(
+        scDisplay: SCDisplay,
+        content: SCShareableContent,
+        excludedWindows: [NSWindow],
+        excludedBundleIDs: Set<String>
+    ) -> SCContentFilter {
+        let excludedWindowIDs = Set(excludedWindows.map { CGWindowID($0.windowNumber) })
+        let scExcludedWindows = content.windows.filter { win in
+            if excludedWindowIDs.contains(win.windowID) { return true }
+            if let bid = win.owningApplication?.bundleIdentifier, excludedBundleIDs.contains(bid) {
+                return true
+            }
+            return false
+        }
+        return SCContentFilter(display: scDisplay, excludingWindows: scExcludedWindows)
+    }
+
     func setMicMuted(_ muted: Bool) {
         audioMixer?.setMicMuted(muted)
+    }
+
+    func updateAudioGains(micVolume: Double, systemVolume: Double, voiceIsolation: Bool) {
+        audioMixer?.updateGains(
+            micVolume: Float(micVolume),
+            systemVolume: Float(systemVolume),
+            voiceIsolation: voiceIsolation
+        )
     }
 
     func togglePause() {
@@ -495,7 +717,7 @@ final class ScreenRecorder: NSObject, ObservableObject {
         }
     }
 
-    func stopAndSaveToDesktop() async throws -> RecordingItem {
+    func stopAndSave(to destinationURL: URL) async throws -> RecordingItem {
         guard isRecording else { throw RecorderError.missingOutputFile }
 
         let finalDuration: TimeInterval
@@ -509,6 +731,7 @@ final class ScreenRecorder: NSObject, ObservableObject {
         isRecording = false
         isPaused = false
 
+        cameraManager?.setRecordingHandler(nil)
         micCapture?.setSampleHandler(nil)
         if let activeStream = stream {
             try? await activeStream.stopCapture()
@@ -516,22 +739,22 @@ final class ScreenRecorder: NSObject, ObservableObject {
         stream = nil
         streamOutput = nil
         audioMixer = nil
+        activeCompositor = nil
 
         let finishedTempURL = try await pipeline.finish()
 
-        let desktopURL = Self.makeUniqueDesktopMP4URL()
         do {
-            try FileManager.default.moveItem(at: finishedTempURL, to: desktopURL)
+            try FileManager.default.moveItem(at: finishedTempURL, to: destinationURL)
         } catch {
-            try FileManager.default.copyItem(at: finishedTempURL, to: desktopURL)
+            try FileManager.default.copyItem(at: finishedTempURL, to: destinationURL)
             try? FileManager.default.removeItem(at: finishedTempURL)
         }
 
-        let attrs = try? FileManager.default.attributesOfItem(atPath: desktopURL.path)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: destinationURL.path)
         let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
 
         return RecordingItem(
-            url: desktopURL,
+            url: destinationURL,
             createdAt: Date(),
             duration: max(finalDuration, 0.1),
             fileSizeBytes: size
@@ -545,6 +768,7 @@ final class ScreenRecorder: NSObject, ObservableObject {
         isPaused = false
         elapsedSeconds = 0
 
+        cameraManager?.setRecordingHandler(nil)
         micCapture?.setSampleHandler(nil)
         if let activeStream = stream {
             try? await activeStream.stopCapture()
@@ -552,6 +776,7 @@ final class ScreenRecorder: NSObject, ObservableObject {
         stream = nil
         streamOutput = nil
         audioMixer = nil
+        activeCompositor = nil
 
         await pipeline.cancel()
     }
@@ -577,24 +802,6 @@ final class ScreenRecorder: NSObject, ObservableObject {
     private func stopUITimer() {
         uiTimer?.invalidate()
         uiTimer = nil
-    }
-
-    private static func makeUniqueDesktopMP4URL() -> URL {
-        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Desktop")
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        let stamp = formatter.string(from: Date())
-        let baseName = "Loom-\(stamp)"
-
-        var candidate = desktop.appendingPathComponent("\(baseName).mp4")
-        var counter = 2
-        while FileManager.default.fileExists(atPath: candidate.path) {
-            candidate = desktop.appendingPathComponent("\(baseName)-\(counter).mp4")
-            counter += 1
-        }
-        return candidate
     }
 }
 

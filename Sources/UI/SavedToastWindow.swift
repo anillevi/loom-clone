@@ -6,7 +6,7 @@ final class SavedToastWindow: NSPanel {
 
     init() {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 356, height: 126),
+            contentRect: NSRect(x: 0, y: 0, width: 396, height: 126),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -21,13 +21,22 @@ final class SavedToastWindow: NSPanel {
         sharingType = .none
     }
 
-    func show(item: RecordingItem, onOpen: @escaping () -> Void, onReveal: @escaping () -> Void) {
+    func show(
+        item: RecordingItem,
+        onOpen: @escaping () -> Void,
+        onEdit: @escaping () -> Void,
+        onReveal: @escaping () -> Void
+    ) {
         dismissWorkItem?.cancel()
 
         let view = SavedToastView(
             item: item,
             onOpen: { [weak self] in
                 onOpen()
+                self?.close()
+            },
+            onEdit: { [weak self] in
+                onEdit()
                 self?.close()
             },
             onReveal: { [weak self] in
@@ -44,12 +53,12 @@ final class SavedToastWindow: NSPanel {
         )
 
         let hosting = NSHostingView(rootView: view)
-        hosting.frame = NSRect(x: 0, y: 0, width: 356, height: 126)
+        hosting.frame = NSRect(x: 0, y: 0, width: 396, height: 126)
         contentView = hosting
 
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let vf = screen.visibleFrame
-            setFrameOrigin(NSPoint(x: vf.maxX - 376, y: vf.maxY - 144))
+            setFrameOrigin(NSPoint(x: vf.maxX - 416, y: vf.maxY - 144))
         }
 
         orderFrontRegardless()
@@ -69,6 +78,7 @@ private final class CopyButtonState: ObservableObject {
 private struct SavedToastView: View {
     let item: RecordingItem
     let onOpen: () -> Void
+    let onEdit: () -> Void
     let onReveal: () -> Void
     let onCopyPath: () -> Void
     let onClose: () -> Void
@@ -88,7 +98,7 @@ private struct SavedToastView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Saved MP4 to Desktop")
+                    Text("Saved Recording")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
                     Text("\(item.fileName) · \(item.formattedDuration) · \(item.formattedFileSize)")
@@ -111,23 +121,34 @@ private struct SavedToastView: View {
                 .buttonStyle(.plain)
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 Button(action: onOpen) {
-                    Label("Open Video", systemImage: "play.fill")
+                    Label("Open", systemImage: "play.fill")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 11)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(Color(red: 0.39, green: 0.31, blue: 0.96))
                         .cornerRadius(7)
                 }
                 .buttonStyle(.plain)
 
+                Button(action: onEdit) {
+                    Label("Edit / GIF", systemImage: "scissors")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(red: 0.84, green: 0.28, blue: 0.50))
+                        .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
+
                 Button(action: onReveal) {
-                    Label("Show in Finder", systemImage: "folder")
+                    Label("Finder", systemImage: "folder")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(.white.opacity(0.92))
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 6)
                         .background(Color.white.opacity(0.12))
                         .cornerRadius(7)
@@ -139,10 +160,10 @@ private struct SavedToastView: View {
                     copyState.copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copyState.copied = false }
                 }) {
-                    Label(copyState.copied ? "Copied" : "Copy Path", systemImage: copyState.copied ? "checkmark" : "doc.on.doc")
+                    Label(copyState.copied ? "Copied" : "Path", systemImage: copyState.copied ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(.white.opacity(0.92))
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 6)
                         .background(Color.white.opacity(0.12))
                         .cornerRadius(7)
@@ -151,7 +172,7 @@ private struct SavedToastView: View {
             }
         }
         .padding(14)
-        .frame(width: 356, height: 126)
+        .frame(width: 396, height: 126)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Color(red: 0.11, green: 0.11, blue: 0.15).opacity(0.96))

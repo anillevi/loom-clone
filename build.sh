@@ -76,12 +76,21 @@ swiftc \
     -framework AppKit \
     -framework SwiftUI \
     -framework AVFoundation \
+    -framework AVKit \
     -framework ScreenCaptureKit \
     -framework CoreMedia \
     -framework CoreVideo \
     -framework CoreImage \
     -framework Accelerate \
     -framework UserNotifications \
+    -framework Vision \
+    -framework Speech \
+    -framework Carbon \
+    -framework CryptoKit \
+    -framework Security \
+    -framework ImageIO \
+    -framework UniformTypeIdentifiers \
+    -framework Metal \
     "${SWIFT_FILES[@]}" \
     -o "$MACOS_DIR/LoomClone"
 

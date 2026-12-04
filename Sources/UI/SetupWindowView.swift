@@ -1,22 +1,48 @@
 import AVFoundation
 import SwiftUI
 
+enum SetupTab: String, CaseIterable, Identifiable {
+    case record = "Record"
+    case styleFX = "Style & FX"
+    case exportPrivacy = "Export & Privacy"
+
+    var id: String { rawValue }
+}
+
+final class SetupTabState: ObservableObject {
+    @Published var selectedTab: SetupTab = .record
+}
+
 struct SetupWindowView: View {
     @ObservedObject var config: RecordingConfig
     @ObservedObject var permissions: PermissionManager
     @ObservedObject var micCapture: MicCapture
     @ObservedObject var recorder: ScreenRecorder
+    @ObservedObject var tabState: SetupTabState
 
     let recentRecordings: [RecordingItem]
+    let stagedClips: [RecordingItem]
     let statusError: String?
     let onStartRecording: () -> Void
+    let onSelectArea: () -> Void
     let onRefreshDevices: () -> Void
+    let onChooseSaveFolder: () -> Void
     let onOpenRecording: (RecordingItem) -> Void
+    let onEditRecording: (RecordingItem) -> Void
     let onRevealRecording: (RecordingItem) -> Void
+    let onStitchClips: () -> Void
+    let onClearStagedClips: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             headerView
+
+            Picker("", selection: $tabState.selectedTab) {
+                ForEach(SetupTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
 
             if !permissions.screenRecordingGranted ||
                 (config.cameraEnabled && permissions.cameraStatus != .granted) ||
@@ -33,151 +59,59 @@ struct SetupWindowView: View {
                         .foregroundColor(.white.opacity(0.9))
                         .lineLimit(3)
                 }
-                .padding(10)
+                .padding(9)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.orange.opacity(0.15))
-                .cornerRadius(10)
+                .cornerRadius(9)
             }
 
-            // Screen Section
-            sectionCard(title: "Screen", icon: "display") {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch tabState.selectedTab {
+                    case .record:
+                        recordTabContent
+                    case .styleFX:
+                        styleFXTabContent
+                    case .exportPrivacy:
+                        exportPrivacyTabContent
+                    }
+                }
+                .padding(.bottom, 4)
+            }
+            .frame(maxHeight: 440)
+
+            // Multi-clip banner if clips are staged
+            if !stagedClips.isEmpty {
                 HStack(spacing: 8) {
-                    Picker("Display", selection: $config.selectedDisplayID) {
-                        if config.availableDisplays.isEmpty {
-                            Text("Grant Screen Access to list displays").tag(Optional<CGDirectDisplayID>.none)
-                        } else {
-                            ForEach(config.availableDisplays) { disp in
-                                Text(disp.name).tag(Optional(disp.id))
-                            }
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(maxWidth: .infinity)
-
-                    Button(action: onRefreshDevices) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.8))
-                            .frame(width: 26, height: 26)
-                            .background(Color.white.opacity(0.08))
-                            .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Refresh displays and devices")
-                }
-
-                HStack {
-                    Text("Frame rate")
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.75))
+                    Image(systemName: "film.stack")
+                        .foregroundColor(Color(red: 0.62, green: 0.54, blue: 1.0))
+                    Text("\(stagedClips.count) clip(s) queued")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.white)
                     Spacer()
-                    Picker("", selection: $config.frameRate) {
-                        ForEach(FrameRateOption.allCases) { fps in
-                            Text(fps.label).tag(fps)
-                        }
+                    if stagedClips.count >= 2 {
+                        Button("Stitch MP4") { onStitchClips() }
+                            .font(.system(size: 11, weight: .semibold))
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 140)
+                    Button("Clear") { onClearStagedClips() }
+                        .font(.system(size: 11))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 }
+                .padding(9)
+                .background(Color(red: 0.38, green: 0.28, blue: 0.96).opacity(0.18))
+                .cornerRadius(9)
             }
 
-            // Camera Bubble Section
-            sectionCard(title: "Camera Bubble", icon: "person.crop.circle") {
-                Toggle(isOn: $config.cameraEnabled) {
-                    Text("Show circular camera on screen")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor(.white)
-                }
-                .toggleStyle(.switch)
-
-                if config.cameraEnabled {
-                    Picker("Camera", selection: $config.selectedCameraID) {
-                        if config.availableCameras.isEmpty {
-                            Text("No camera detected").tag(Optional<String>.none)
-                        } else {
-                            ForEach(config.availableCameras, id: \.uniqueID) { cam in
-                                Text(cam.localizedName).tag(Optional(cam.uniqueID))
-                            }
-                        }
-                    }
-                    .labelsHidden()
-
-                    HStack {
-                        Text("Bubble size")
-                            .font(.system(size: 12))
-                            .foregroundColor(.white.opacity(0.75))
-                        Spacer()
-                        Picker("", selection: $config.bubbleSize) {
-                            ForEach(BubbleSize.allCases) { sz in
-                                Text(sz.label).tag(sz)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 175)
-                    }
-
-                    Toggle(isOn: $config.mirrorCamera) {
-                        Text("Mirror camera horizontally")
-                            .font(.system(size: 12))
-                            .foregroundColor(.white.opacity(0.8))
-                    }
-                    .toggleStyle(.checkbox)
-                }
-            }
-
-            // Audio Section
-            sectionCard(title: "Audio", icon: "waveform") {
-                Toggle(isOn: $config.micEnabled) {
-                    Text("Record Microphone")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor(.white)
-                }
-                .toggleStyle(.switch)
-
-                if config.micEnabled {
-                    Picker("Microphone", selection: $config.selectedMicID) {
-                        if config.availableMics.isEmpty {
-                            Text("No microphone detected").tag(Optional<String>.none)
-                        } else {
-                            ForEach(config.availableMics, id: \.uniqueID) { mic in
-                                Text(mic.localizedName).tag(Optional(mic.uniqueID))
-                            }
-                        }
-                    }
-                    .labelsHidden()
-
-                    MicMeterBar(level: micCapture.level)
-                }
-
-                Toggle(isOn: $config.systemAudioEnabled) {
-                    Text("Record Mac System Audio")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor(.white)
-                }
-                .toggleStyle(.switch)
-            }
-
-            // Footer options + Record CTA
-            HStack {
-                Text("Countdown")
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.75))
-                Spacer()
-                Picker("", selection: $config.countdownSeconds) {
-                    Text("Instant").tag(0)
-                    Text("3 sec").tag(3)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 140)
-            }
-            .padding(.horizontal, 4)
-
+            // Primary Record CTA
             Button(action: onStartRecording) {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(Color.white)
                         .frame(width: 10, height: 10)
-                    Text(recorder.isRecording ? "Recording…" : "Start Recording")
+                    Text(recorder.isRecording ? "Recording…" : (config.multiClipMode ? "Record Next Clip" : "Start Recording"))
                         .font(.system(size: 14, weight: .semibold))
                 }
                 .foregroundColor(.white)
@@ -200,28 +134,237 @@ struct SetupWindowView: View {
 
             HStack {
                 Image(systemName: "folder.fill")
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundColor(.white.opacity(0.5))
-                Text("Saves MP4 directly to ~/Desktop")
+                Text("Saves to \(config.saveFolderURL.lastPathComponent)")
                     .font(.system(size: 11))
                     .foregroundColor(.white.opacity(0.55))
+                    .lineLimit(1)
                 Spacer()
-                Text("⌘⇧R")
+                Text("Global: ⌘⇧R")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundColor(.white.opacity(0.45))
             }
+        }
+        .padding(16)
+        .frame(width: 420)
+        .background(Color(red: 0.09, green: 0.09, blue: 0.13))
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - Tab 1: Record
+
+    private var recordTabContent: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            sectionCard(title: "Capture Source", icon: "display") {
+                Picker("", selection: $config.captureMode) {
+                    ForEach(CaptureMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if config.captureMode == .display || config.captureMode == .area {
+                    HStack(spacing: 8) {
+                        Picker("Display", selection: $config.selectedDisplayID) {
+                            if config.availableDisplays.isEmpty {
+                                Text("Grant Screen Access to list displays").tag(Optional<CGDirectDisplayID>.none)
+                            } else {
+                                ForEach(config.availableDisplays) { disp in
+                                    Text(disp.name).tag(Optional(disp.id))
+                                }
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity)
+
+                        refreshButton
+                    }
+                }
+
+                if config.captureMode == .window {
+                    HStack(spacing: 8) {
+                        Picker("Window", selection: $config.selectedWindowID) {
+                            if config.availableWindows.isEmpty {
+                                Text("No windows detected").tag(Optional<CGWindowID>.none)
+                            } else {
+                                ForEach(config.availableWindows) { win in
+                                    Text(win.displayName).tag(Optional(win.id))
+                                }
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity)
+
+                        refreshButton
+                    }
+                }
+
+                if config.captureMode == .area {
+                    HStack(spacing: 8) {
+                        Picker("Aspect", selection: $config.areaAspectPreset) {
+                            ForEach(AspectPreset.allCases) { p in
+                                Text(p.rawValue).tag(p)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: .infinity)
+
+                        Button("Select Area") { onSelectArea() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+
+                    if let rect = config.selectedAreaRect {
+                        Text("Selected: \(Int(rect.width))×\(Int(rect.height)) at (\(Int(rect.origin.x)), \(Int(rect.origin.y)))")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(Color(red: 0.62, green: 0.54, blue: 1.0))
+                    } else {
+                        Text("Tip: Click \"Select Area\" or hit Record to drag a region.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                }
+
+                HStack {
+                    Text("Frame rate")
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.75))
+                    Spacer()
+                    Picker("", selection: $config.frameRate) {
+                        ForEach(FrameRateOption.allCases) { fps in
+                            Text(fps.label).tag(fps)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 130)
+
+                    Picker("", selection: $config.countdownSeconds) {
+                        Text("0s").tag(0)
+                        Text("3s").tag(3)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 82)
+                }
+            }
+
+            sectionCard(title: "Camera Bubble", icon: "person.crop.circle") {
+                Toggle(isOn: $config.cameraEnabled) {
+                    Text(config.captureMode == .cameraOnly ? "Camera Active" : "Show camera overlay")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(.white)
+                }
+                .toggleStyle(.switch)
+
+                if config.cameraEnabled || config.captureMode == .cameraOnly {
+                    Picker("Camera", selection: $config.selectedCameraID) {
+                        if config.availableCameras.isEmpty {
+                            Text("No camera detected").tag(Optional<String>.none)
+                        } else {
+                            ForEach(config.availableCameras, id: \.uniqueID) { cam in
+                                Text(cam.localizedName).tag(Optional(cam.uniqueID))
+                            }
+                        }
+                    }
+                    .labelsHidden()
+
+                    if config.captureMode != .cameraOnly {
+                        HStack {
+                            Text("Size")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.white.opacity(0.7))
+                            Picker("", selection: $config.bubbleSize) {
+                                ForEach(BubbleSize.allCases) { sz in
+                                    Text(sz.rawValue).tag(sz)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 112)
+
+                            Spacer()
+
+                            Picker("", selection: $config.bubbleShape) {
+                                ForEach(BubbleShape.allCases) { sh in
+                                    Text(sh.rawValue).tag(sh)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 175)
+                        }
+                    }
+
+                    HStack(spacing: 14) {
+                        Toggle("Mirror", isOn: $config.mirrorCamera)
+                            .font(.system(size: 12))
+                            .toggleStyle(.checkbox)
+                        Toggle("Portrait Blur", isOn: $config.backgroundBlur)
+                            .font(.system(size: 12))
+                            .toggleStyle(.checkbox)
+                    }
+                }
+            }
+
+            sectionCard(title: "Audio & Mixing", icon: "waveform") {
+                Toggle(isOn: $config.micEnabled) {
+                    Text("Record Microphone")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(.white)
+                }
+                .toggleStyle(.switch)
+
+                if config.micEnabled {
+                    Picker("Microphone", selection: $config.selectedMicID) {
+                        if config.availableMics.isEmpty {
+                            Text("No microphone detected").tag(Optional<String>.none)
+                        } else {
+                            ForEach(config.availableMics, id: \.uniqueID) { mic in
+                                Text(mic.localizedName).tag(Optional(mic.uniqueID))
+                            }
+                        }
+                    }
+                    .labelsHidden()
+
+                    MicMeterBar(level: micCapture.level)
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "mic.fill").font(.system(size: 10.5)).foregroundColor(.white.opacity(0.65))
+                        Slider(value: $config.micVolume, in: 0...2.0)
+                        Text("\(Int(config.micVolume * 100))%")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.7))
+                            .frame(width: 36, alignment: .trailing)
+                    }
+
+                    Toggle("Voice Isolation (Noise & Rumble Reduction)", isOn: $config.voiceIsolationEnabled)
+                        .font(.system(size: 11.5))
+                        .toggleStyle(.checkbox)
+                }
+
+                if config.captureMode != .cameraOnly {
+                    Toggle(isOn: $config.systemAudioEnabled) {
+                        Text("Record Mac System Audio")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(.white)
+                    }
+                    .toggleStyle(.switch)
+
+                    if config.systemAudioEnabled {
+                        HStack(spacing: 8) {
+                            Image(systemName: "speaker.wave.2.fill").font(.system(size: 10.5)).foregroundColor(.white.opacity(0.65))
+                            Slider(value: $config.systemAudioVolume, in: 0...2.0)
+                            Text("\(Int(config.systemAudioVolume * 100))%")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.7))
+                                .frame(width: 36, alignment: .trailing)
+                        }
+                    }
+                }
+            }
 
             if !recentRecordings.isEmpty {
-                Divider().background(Color.white.opacity(0.12))
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Recent Recordings")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.65))
-                    ForEach(recentRecordings.prefix(3)) { item in
-                        HStack(spacing: 8) {
-                            Image(systemName: "film")
-                                .font(.system(size: 11))
-                                .foregroundColor(Color(red: 0.56, green: 0.48, blue: 1.0))
+                sectionCard(title: "Recent Recordings", icon: "film") {
+                    ForEach(recentRecordings.prefix(4)) { item in
+                        HStack(spacing: 7) {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(item.fileName)
                                     .font(.system(size: 11.5, weight: .medium))
@@ -233,8 +376,16 @@ struct SetupWindowView: View {
                                     .foregroundColor(.white.opacity(0.5))
                             }
                             Spacer()
+                            Button("Edit") { onEditRecording(item) }
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .buttonStyle(.plain)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color(red: 0.42, green: 0.34, blue: 0.96))
+                                .cornerRadius(6)
                             Button("Open") { onOpenRecording(item) }
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: 10.5, weight: .medium))
                                 .buttonStyle(.plain)
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 8)
@@ -243,23 +394,215 @@ struct SetupWindowView: View {
                                 .cornerRadius(6)
                             Button(action: { onRevealRecording(item) }) {
                                 Image(systemName: "folder")
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 10.5))
                                     .foregroundColor(.white.opacity(0.8))
                                     .padding(5)
                                     .background(Color.white.opacity(0.08))
                                     .cornerRadius(6)
                             }
                             .buttonStyle(.plain)
-                            .help("Show in Finder")
                         }
                     }
                 }
             }
         }
-        .padding(18)
-        .frame(width: 390)
-        .background(Color(red: 0.09, green: 0.09, blue: 0.13))
-        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - Tab 2: Style & FX
+
+    private var styleFXTabContent: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            sectionCard(title: "Screen Studio Canvas Framing", icon: "sparkles.rectangle.stack") {
+                Picker("Background", selection: $config.canvasTheme) {
+                    ForEach(CanvasTheme.allCases) { theme in
+                        Text(theme.rawValue).tag(theme)
+                    }
+                }
+                .labelsHidden()
+
+                if config.canvasTheme != .none {
+                    HStack {
+                        Text("Padding")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.white.opacity(0.75))
+                        Slider(value: $config.canvasPadding, in: 16...120)
+                        Text("\(Int(config.canvasPadding))px")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.7))
+                            .frame(width: 40, alignment: .trailing)
+                    }
+                    Text("Adds rounded corners, drop shadow, and gradient backdrop around your recording.")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.white.opacity(0.55))
+                }
+            }
+
+            sectionCard(title: "Presentation & Cursor Effects", icon: "cursorarrow.click.2") {
+                Toggle("Mouse Click Highlight Ripples", isOn: $config.clickHighlightEnabled)
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+
+                Toggle("Cursor Spotlight Halo", isOn: $config.cursorHaloEnabled)
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+
+                Toggle("Auto-Zoom on Clicks (1.55× smooth pan)", isOn: $config.autoZoomOnClicks)
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+
+                Toggle("Keystroke Overlay (Show Shortcuts)", isOn: $config.keystrokeOverlayEnabled)
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+
+                if config.keystrokeOverlayEnabled && !permissions.accessibilityGranted {
+                    HStack {
+                        Text("Accessibility permission needed for global keystrokes")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.yellow)
+                        Spacer()
+                        Button("Enable") {
+                            permissions.requestAccessibilityPrompt()
+                            permissions.openAccessibilitySettings()
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+
+                Toggle("Auto-Fade Screen Drawings (after 3s)", isOn: $config.annotationAutoFade)
+                    .font(.system(size: 12))
+                    .toggleStyle(.checkbox)
+            }
+
+            sectionCard(title: "Global Hotkeys (Work From Any App)", icon: "keyboard") {
+                hotkeyRow("Start / Stop Recording", "⌘ ⇧ R")
+                hotkeyRow("Pause / Resume", "⌘ ⇧ P")
+                hotkeyRow("Mute / Unmute Mic", "⌘ ⇧ M")
+                hotkeyRow("Toggle Camera Bubble", "⌘ ⇧ C")
+                hotkeyRow("Toggle Screen Drawing", "⌘ ⇧ D")
+            }
+        }
+    }
+
+    // MARK: - Tab 3: Export & Privacy
+
+    private var exportPrivacyTabContent: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            sectionCard(title: "Output & Workflow", icon: "square.and.arrow.down") {
+                HStack(spacing: 8) {
+                    Text(config.saveFolderPath)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.8))
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                    Spacer()
+                    Button("Choose…") { onChooseSaveFolder() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
+                    Text("Name")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white.opacity(0.7))
+                    TextField("Loom-{date}-{time}", text: $config.filenameTemplate)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+                }
+
+                Toggle("Auto-copy finished video file to clipboard", isOn: $config.autoCopyFileToClipboard)
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+
+                Toggle("Open Quick Editor (Trim / GIF / Captions / S3) after stop", isOn: $config.openEditorAfterStop)
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+
+                Toggle("Multi-Clip Mode (record takes & stitch into 1 MP4)", isOn: $config.multiClipMode)
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+            }
+
+            sectionCard(title: "Privacy", icon: "eye.slash") {
+                Toggle("Hide Desktop icons while recording", isOn: $config.hideDesktopIcons)
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Exclude Apps From Recording")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.8))
+                        Spacer()
+                        refreshButton
+                    }
+
+                    if config.availableRunningApps.isEmpty {
+                        Text("Click refresh to list running apps.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.5))
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(config.availableRunningApps) { app in
+                                    let isExcluded = config.excludedAppBundleIDs.contains(app.id)
+                                    Button(action: {
+                                        if isExcluded {
+                                            config.excludedAppBundleIDs.remove(app.id)
+                                        } else {
+                                            config.excludedAppBundleIDs.insert(app.id)
+                                        }
+                                    }) {
+                                        HStack(spacing: 7) {
+                                            Image(systemName: isExcluded ? "checkmark.square.fill" : "square")
+                                                .foregroundColor(isExcluded ? Color(red: 0.58, green: 0.49, blue: 1.0) : .white.opacity(0.4))
+                                            Text(app.name)
+                                                .font(.system(size: 11.5))
+                                                .foregroundColor(.white.opacity(0.9))
+                                            Spacer()
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 120)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Shared UI Helpers
+
+    private var refreshButton: some View {
+        Button(action: onRefreshDevices) {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(.white.opacity(0.8))
+                .frame(width: 24, height: 24)
+                .background(Color.white.opacity(0.08))
+                .cornerRadius(6)
+        }
+        .buttonStyle(.plain)
+        .help("Refresh displays, windows, and devices")
+    }
+
+    private func hotkeyRow(_ label: String, _ keys: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundColor(.white.opacity(0.82))
+            Spacer()
+            Text(keys)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundColor(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.10))
+                .cornerRadius(5)
+        }
     }
 
     private var headerView: some View {
@@ -283,16 +626,16 @@ struct SetupWindowView: View {
             }
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("LoomClone")
-                    .font(.system(size: 16, weight: .bold))
+                Text("LoomClone Studio")
+                    .font(.system(size: 15.5, weight: .bold))
                     .foregroundColor(.white)
-                Text("Screen + Circle Cam → MP4")
-                    .font(.system(size: 11))
+                Text("Screen · Window · Area · Circle Cam · Local MP4")
+                    .font(.system(size: 10.5))
                     .foregroundColor(.white.opacity(0.55))
             }
             Spacer()
             Text("FREE · LOCAL")
-                .font(.system(size: 9.5, weight: .bold))
+                .font(.system(size: 9, weight: .bold))
                 .foregroundColor(.white.opacity(0.8))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
@@ -302,16 +645,14 @@ struct SetupWindowView: View {
     }
 
     private var permissionsBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             Text("Permissions Needed")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundColor(.yellow)
 
             if !permissions.screenRecordingGranted {
                 HStack {
-                    Text("Screen Recording")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.white.opacity(0.9))
+                    Text("Screen Recording").font(.system(size: 11.5)).foregroundColor(.white.opacity(0.9))
                     Spacer()
                     Button("Allow") {
                         permissions.requestScreenRecording()
@@ -320,28 +661,20 @@ struct SetupWindowView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-
-                    Button("Settings") {
-                        permissions.openScreenRecordingSettings()
-                    }
-                    .font(.system(size: 11))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    Button("Settings") { permissions.openScreenRecordingSettings() }
+                        .font(.system(size: 11))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 }
             }
 
             if config.cameraEnabled && permissions.cameraStatus != .granted {
                 HStack {
-                    Text("Camera Access")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.white.opacity(0.9))
+                    Text("Camera Access").font(.system(size: 11.5)).foregroundColor(.white.opacity(0.9))
                     Spacer()
                     Button(permissions.cameraStatus == .notDetermined ? "Allow" : "Settings") {
                         if permissions.cameraStatus == .notDetermined {
-                            Task {
-                                _ = await permissions.requestCamera()
-                                onRefreshDevices()
-                            }
+                            Task { _ = await permissions.requestCamera(); onRefreshDevices() }
                         } else {
                             permissions.openCameraSettings()
                         }
@@ -354,16 +687,11 @@ struct SetupWindowView: View {
 
             if config.micEnabled && permissions.microphoneStatus != .granted {
                 HStack {
-                    Text("Microphone Access")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.white.opacity(0.9))
+                    Text("Microphone Access").font(.system(size: 11.5)).foregroundColor(.white.opacity(0.9))
                     Spacer()
                     Button(permissions.microphoneStatus == .notDetermined ? "Allow" : "Settings") {
                         if permissions.microphoneStatus == .notDetermined {
-                            Task {
-                                _ = await permissions.requestMicrophone()
-                                onRefreshDevices()
-                            }
+                            Task { _ = await permissions.requestMicrophone(); onRefreshDevices() }
                         } else {
                             permissions.openMicrophoneSettings()
                         }
@@ -374,17 +702,14 @@ struct SetupWindowView: View {
                 }
             }
         }
-        .padding(10)
+        .padding(9)
         .background(Color.yellow.opacity(0.10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.yellow.opacity(0.28), lineWidth: 1)
-        )
-        .cornerRadius(10)
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.yellow.opacity(0.28), lineWidth: 1))
+        .cornerRadius(9)
     }
 
     private func sectionCard<Content: View>(title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: 11.5, weight: .semibold))

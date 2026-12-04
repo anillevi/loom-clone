@@ -34,5 +34,7 @@
     <string>LoomClone uses your microphone to record narration in your MP4 screen recordings.</string>
     <key>NSDesktopFolderUsageDescription</key>
     <string>LoomClone saves finished MP4 recordings directly to your Desktop folder.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>LoomClone uses on-device speech recognition to generate local transcripts and captions for your recordings.</string>
 </dict>
 </plist>

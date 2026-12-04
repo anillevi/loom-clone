@@ -3,22 +3,44 @@ import CoreMedia
 import Foundation
 
 /// Mixes microphone PCM and ScreenCaptureKit system audio PCM into a uniform
-/// 48 kHz, 2-channel, interleaved Float32 CMSampleBuffer stream.
+/// 48 kHz, 2-channel, interleaved Float32 CMSampleBuffer stream, with independent
+/// volume sliders and lightweight Voice Isolation (high-pass rumble cut + smooth noise gate).
 final class AudioMixer {
     private let queue = DispatchQueue(label: "com.anillevi.loomclone.audiomixer")
     private let micEnabled: Bool
     private let systemEnabled: Bool
 
     private var isMicMuted: Bool = false
+    private var micVolume: Float = 1.0
+    private var systemVolume: Float = 0.85
+    private var voiceIsolationEnabled: Bool = true
+
+    // High-pass filter state (85 Hz at 48 kHz) per channel for rumble/fan suppression
+    private var hpPrevInL: Float = 0
+    private var hpPrevOutL: Float = 0
+    private var hpPrevInR: Float = 0
+    private var hpPrevOutR: Float = 0
+    private var gateEnvelope: Float = 1.0
+
     private var systemRingBuffer: [Float] = []
     private let maxSystemBufferFloats = 48000 * 2 / 4 // ~250ms max latency cap
 
     private var outputFormatDescription: CMAudioFormatDescription?
     private let onOutput: (CMSampleBuffer) -> Void
 
-    init(micEnabled: Bool, systemEnabled: Bool, onOutput: @escaping (CMSampleBuffer) -> Void) {
+    init(
+        micEnabled: Bool,
+        systemEnabled: Bool,
+        micVolume: Float = 1.0,
+        systemVolume: Float = 0.85,
+        voiceIsolation: Bool = true,
+        onOutput: @escaping (CMSampleBuffer) -> Void
+    ) {
         self.micEnabled = micEnabled
         self.systemEnabled = systemEnabled
+        self.micVolume = micVolume
+        self.systemVolume = systemVolume
+        self.voiceIsolationEnabled = voiceIsolation
         self.onOutput = onOutput
         self.outputFormatDescription = Self.makeStereoFloat32FormatDescription()
     }
@@ -29,9 +51,22 @@ final class AudioMixer {
         }
     }
 
+    func updateGains(micVolume: Float, systemVolume: Float, voiceIsolation: Bool) {
+        queue.async { [weak self] in
+            self?.micVolume = max(0, min(2.0, micVolume))
+            self?.systemVolume = max(0, min(2.0, systemVolume))
+            self?.voiceIsolationEnabled = voiceIsolation
+        }
+    }
+
     func reset() {
         queue.async { [weak self] in
             self?.systemRingBuffer.removeAll(keepingCapacity: true)
+            self?.hpPrevInL = 0
+            self?.hpPrevOutL = 0
+            self?.hpPrevInR = 0
+            self?.hpPrevOutR = 0
+            self?.gateEnvelope = 1.0
         }
     }
 
@@ -40,18 +75,23 @@ final class AudioMixer {
         queue.async { [weak self] in
             guard let self = self else { return }
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            guard pts.isValid, let micFloats = Self.extractStereoFloat32(from: sampleBuffer), !micFloats.isEmpty else {
+            guard pts.isValid, var micFloats = Self.extractStereoFloat32(from: sampleBuffer), !micFloats.isEmpty else {
                 return
             }
 
-            let micGain: Float = self.isMicMuted ? 0.0 : 1.0
+            if self.voiceIsolationEnabled && !self.isMicMuted {
+                self.applyVoiceIsolation(&micFloats)
+            }
+
+            let micGain: Float = self.isMicMuted ? 0.0 : self.micVolume
+            let sysGain: Float = self.systemVolume
             var outputFloats = [Float](repeating: 0, count: micFloats.count)
 
             if self.systemEnabled {
                 let sysCount = min(micFloats.count, self.systemRingBuffer.count)
                 for i in 0..<micFloats.count {
                     let m = micFloats[i] * micGain
-                    let s = i < sysCount ? self.systemRingBuffer[i] : 0.0
+                    let s = (i < sysCount ? self.systemRingBuffer[i] : 0.0) * sysGain
                     outputFloats[i] = Self.softClip(m + s)
                 }
                 if sysCount > 0 {
@@ -74,7 +114,7 @@ final class AudioMixer {
         queue.async { [weak self] in
             guard let self = self else { return }
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            guard pts.isValid, let sysFloats = Self.extractStereoFloat32(from: sampleBuffer), !sysFloats.isEmpty else {
+            guard pts.isValid, var sysFloats = Self.extractStereoFloat32(from: sampleBuffer), !sysFloats.isEmpty else {
                 return
             }
 
@@ -82,17 +122,58 @@ final class AudioMixer {
                 self.systemRingBuffer.append(contentsOf: sysFloats)
                 if self.systemRingBuffer.count > self.maxSystemBufferFloats {
                     let overflow = self.systemRingBuffer.count - self.maxSystemBufferFloats
-                    // Keep even alignment (L/R stereo pairs)
                     let drop = (overflow / 2) * 2
                     if drop > 0 {
                         self.systemRingBuffer.removeFirst(drop)
                     }
                 }
             } else {
+                let sysGain = self.systemVolume
+                for i in 0..<sysFloats.count {
+                    sysFloats[i] = Self.softClip(sysFloats[i] * sysGain)
+                }
                 if let outSB = self.makeSampleBuffer(from: sysFloats, pts: pts) {
                     self.onOutput(outSB)
                 }
             }
+        }
+    }
+
+    /// 1st-order 85 Hz high-pass filter + smooth downward expander to reduce fan/room noise.
+    private func applyVoiceIsolation(_ samples: inout [Float]) {
+        let alpha: Float = 0.989 // ~85 Hz cutoff at 48 kHz
+        let frameCount = samples.count / 2
+        guard frameCount > 0 else { return }
+
+        var sumSq: Float = 0
+        for f in 0..<frameCount {
+            let idx = f * 2
+            let inL = samples[idx]
+            let outL = alpha * (hpPrevOutL + inL - hpPrevInL)
+            hpPrevInL = inL
+            hpPrevOutL = outL
+
+            let inR = samples[idx + 1]
+            let outR = alpha * (hpPrevOutR + inR - hpPrevInR)
+            hpPrevInR = inR
+            hpPrevOutR = outR
+
+            samples[idx] = outL
+            samples[idx + 1] = outR
+            sumSq += outL * outL + outR * outR
+        }
+
+        let rms = sqrt(sumSq / Float(samples.count))
+        let threshold: Float = 0.008 // ~-42 dBFS noise floor
+        let targetGain: Float = rms >= threshold ? 1.0 : max(0.08, (rms / threshold) * (rms / threshold))
+
+        // Smooth envelope across buffer so speech attacks are crisp and release is natural
+        let coeff: Float = targetGain > gateEnvelope ? 0.35 : 0.08
+        for f in 0..<frameCount {
+            gateEnvelope += (targetGain - gateEnvelope) * coeff
+            let idx = f * 2
+            samples[idx] *= gateEnvelope
+            samples[idx + 1] *= gateEnvelope
         }
     }
 
@@ -173,7 +254,6 @@ final class AudioMixer {
         return sbStatus == noErr ? sampleBuffer : nil
     }
 
-    /// Extracts interleaved 2-channel Float32 PCM samples from an arbitrary PCM CMSampleBuffer.
     private static func extractStereoFloat32(from sampleBuffer: CMSampleBuffer) -> [Float]? {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
