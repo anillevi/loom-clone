@@ -69,3 +69,7 @@ On first launch, grant macOS permissions as needed:
 This app was originally created from the following prompt:
 
 > Build me a free version of Loom that records my screen with my camera in a circle on it, and saves the recording to my Desktop as an MP4 file.
+
+Follow-up prompt:
+
+> Can you examine other screen recording software and build a list of common most needed features that can be built into this app? Build them all.
